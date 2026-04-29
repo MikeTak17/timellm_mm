@@ -1,0 +1,1 @@
+This dataset consists of multiple time series variables, where each sample represents a univariate segment extracted from a multivariate sequence. Each variable is paired with its own summarized textual context, providing background information to support forecasting.

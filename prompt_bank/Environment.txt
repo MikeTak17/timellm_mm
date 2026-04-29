@@ -1,0 +1,1 @@
+This dataset consists of a univariate time series representing daily Air Quality Index (AQI) observations over an extended period. Each sequence reflects temporal variations in air pollution levels, where higher values indicate poorer air quality and increased potential health risks, and can be paired with contextual information to support forecasting.
