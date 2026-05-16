@@ -134,13 +134,38 @@ def del_files(dir_path):
     shutil.rmtree(dir_path)
 
 
+def prepare_aux_input_for_eval(batch_text, args, device):
+    if batch_text is None:
+        return None, None
+
+    summary_text = None
+    retrieved_future = None
+
+    if isinstance(batch_text, dict):
+        if int(getattr(args, 'use_retrieved_text', 1)) == 1:
+            summary_text = batch_text.get('summary_text', None)
+
+        if int(getattr(args, 'use_retrieved_value', 1)) == 1:
+            retrieved_future = batch_text.get('retrieved_future', None)
+
+            if torch.is_tensor(retrieved_future):
+                retrieved_future = retrieved_future.float().to(device)
+    else:
+        if int(getattr(args, 'use_retrieved_text', 1)) == 1:
+            summary_text = batch_text
+
+    return summary_text, retrieved_future
+
+
 def vali(args, accelerator, model, vali_data, vali_loader, criterion, mae_metric):
     total_loss = []
     total_mae_loss = []
+
     model.eval()
 
     with torch.no_grad():
         for i, batch in enumerate(vali_loader):
+
             if len(batch) == 5:
                 batch_x, batch_y, batch_x_mark, batch_y_mark, batch_text = batch
             else:
@@ -152,23 +177,68 @@ def vali(args, accelerator, model, vali_data, vali_loader, criterion, mae_metric
             batch_x_mark = batch_x_mark.float().to(accelerator.device)
             batch_y_mark = batch_y_mark.float().to(accelerator.device)
 
-            dec_inp = torch.zeros_like(batch_y[:, -args.pred_len:, :]).float()
-            dec_inp = torch.cat([batch_y[:, :args.label_len, :], dec_inp], dim=1).float().to(accelerator.device)
+            dec_inp = torch.zeros_like(
+                batch_y[:, -args.pred_len:, :]
+            ).float()
+
+            dec_inp = torch.cat(
+                [
+                    batch_y[:, :args.label_len, :],
+                    dec_inp
+                ],
+                dim=1
+            ).float().to(accelerator.device)
+
             batch_y = batch_y.to(accelerator.device)
+
+            if args.model == 'TimeLLM':
+                summary_text, retrieved_future = prepare_aux_input_for_eval(
+                    batch_text,
+                    args,
+                    accelerator.device
+                )
+            else:
+                summary_text = None
+                retrieved_future = None
 
             if args.use_amp:
                 with torch.cuda.amp.autocast():
                     if args.model == 'TimeLLM':
-                        outputs = model(batch_x, batch_x_mark, dec_inp, batch_y_mark, text=batch_text)
+                        outputs = model(
+                            batch_x,
+                            batch_x_mark,
+                            dec_inp,
+                            batch_y_mark,
+                            text=summary_text,
+                            retrieved_future=retrieved_future
+                        )
                     else:
-                        outputs = model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                        outputs = model(
+                            batch_x,
+                            batch_x_mark,
+                            dec_inp,
+                            batch_y_mark
+                        )
             else:
                 if args.model == 'TimeLLM':
-                    outputs = model(batch_x, batch_x_mark, dec_inp, batch_y_mark, text=batch_text)
+                    outputs = model(
+                        batch_x,
+                        batch_x_mark,
+                        dec_inp,
+                        batch_y_mark,
+                        text=summary_text,
+                        retrieved_future=retrieved_future
+                    )
                 else:
-                    outputs = model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                    outputs = model(
+                        batch_x,
+                        batch_x_mark,
+                        dec_inp,
+                        batch_y_mark
+                    )
 
             f_dim = -1 if args.features == 'MS' else 0
+
             outputs = outputs[:, -args.pred_len:, f_dim:]
             batch_y = batch_y[:, -args.pred_len:, f_dim:]
 
@@ -182,6 +252,7 @@ def vali(args, accelerator, model, vali_data, vali_loader, criterion, mae_metric
     total_mae_loss = float(np.average(total_mae_loss))
 
     model.train()
+
     return total_loss, total_mae_loss
 
 

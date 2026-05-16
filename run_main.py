@@ -96,8 +96,42 @@ parser.add_argument('--pct_start', type=float, default=0.2, help='pct_start')
 parser.add_argument('--use_amp', action='store_true', help='use automatic mixed precision training', default=False)
 parser.add_argument('--llm_layers', type=int, default=6)
 parser.add_argument('--percent', type=int, default=100)
+parser.add_argument('--use_retrieved_text', type=int, default=1, help='1: use retrieved/summary text in TimeLLM prompt; 0: disable text input')
+parser.add_argument('--use_retrieved_value', type=int, default=1, help='1: use retrieved future horizon values in TimeLLM prompt; 0: disable value input')
 
 args = parser.parse_args()
+
+
+def prepare_aux_input(batch_text, args, device=None):
+    """
+    Dataset_Custom returns the 5th batch item as a dict:
+      {summary_text, retrieved_future, feature_name, sample_start}
+    This helper enables separate switches for text/value retrieval inputs.
+    It is backward-compatible with the old list-of-text format.
+    """
+    if isinstance(batch_text, dict):
+        aux = dict(batch_text)
+
+        if int(args.use_retrieved_text) == 0:
+            summary = aux.get('summary_text', None)
+            if isinstance(summary, (list, tuple)):
+                aux['summary_text'] = [''] * len(summary)
+            else:
+                aux['summary_text'] = ''
+
+        if int(args.use_retrieved_value) == 0:
+            aux['retrieved_future'] = None
+        else:
+            if 'retrieved_future' in aux and torch.is_tensor(aux['retrieved_future']) and device is not None:
+                aux['retrieved_future'] = aux['retrieved_future'].float().to(device)
+
+        return aux
+
+    if int(args.use_retrieved_text) == 0:
+        return None
+
+    return batch_text
+
 ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=False)
 deepspeed_plugin = DeepSpeedPlugin(hf_ds_config='./ds_config_zero2.json')
 accelerator = Accelerator(kwargs_handlers=[ddp_kwargs])
@@ -196,6 +230,9 @@ for ii in range(args.itr):
             batch_x_mark = batch_x_mark.float().to(accelerator.device)
             batch_y_mark = batch_y_mark.float().to(accelerator.device)
 
+            if args.model == 'TimeLLM':
+                batch_text = prepare_aux_input(batch_text, args, accelerator.device)
+
             dec_inp = torch.zeros_like(batch_y[:, -args.pred_len:, :]).float().to(accelerator.device)
             dec_inp = torch.cat([batch_y[:, :args.label_len, :], dec_inp], dim=1).float().to(accelerator.device)
 
@@ -235,15 +272,52 @@ for ii in range(args.itr):
                 loss = criterion(outputs, batch_y_slice)
                 train_loss.append(loss.item())
 
-            if (i + 1) % 100 == 0:
-                accelerator.print("\titers: {0}, epoch: {1} | loss: {2:.7f}".format(
-                    i + 1, epoch + 1, loss.item()
-                ))
-                speed = (time.time() - time_now) / iter_count
-                left_time = speed * ((args.train_epochs - epoch) * train_steps - i)
-                accelerator.print('\tspeed: {:.4f}s/iter; left time: {:.4f}s'.format(speed, left_time))
-                iter_count = 0
-                time_now = time.time()
+                if (i + 1) % 100 == 0:
+
+                    accelerator.print(
+                        "\titers: {0}, epoch: {1} | loss: {2:.7f}".format(
+                            i + 1,
+                            epoch + 1,
+                            loss.item()
+                        )
+                    )
+
+                    # =========================
+                    # Gate statistics
+                    # =========================
+
+                    model_ref = model.module if hasattr(model, "module") else model
+
+                    if hasattr(model_ref, "last_gate") and model_ref.last_gate is not None:
+
+                        gate = model_ref.last_gate
+
+                        accelerator.print(
+                            "gate mean: {:.4f} | min: {:.4f} | max: {:.4f}".format(
+                                gate.mean().item(),
+                                gate.min().item(),
+                                gate.max().item()
+                            )
+                        )
+
+                        accelerator.print(
+                            "first sample gate: {}".format(
+                                gate[0, :, 0][:10].float().cpu().numpy()
+                            )
+                        )
+
+                    speed = (time.time() - time_now) / iter_count
+                    left_time = speed * ((args.train_epochs - epoch) * train_steps - i)
+
+                    accelerator.print(
+                        '\tspeed: {:.4f}s/iter; left time: {:.4f}s'.format(
+                            speed,
+                            left_time
+                        )
+                    )
+
+                    iter_count = 0
+                    time_now = time.time()
 
             if args.use_amp:
                 scaler.scale(loss).backward()

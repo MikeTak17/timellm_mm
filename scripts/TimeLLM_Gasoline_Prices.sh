@@ -1,7 +1,7 @@
 model_name=TimeLLM
 train_epochs=10
-learning_rate=0.01
-llama_layers=4
+learning_rate=0.0001
+llama_layers=6
 
 master_port=00097
 num_process=1
@@ -15,19 +15,21 @@ accelerate launch --mixed_precision bf16 --num_processes $num_process --main_pro
   --task_name short_term_forecast \
   --is_training 1 \
   --root_path ./dataset/Energy/ \
-  --data_path Gasoline_Prices_text.csv \
+  --data_path energy_text_with_text_summary.csv \
   --model_id Gasoline_Prices_36_12 \
   --model $model_name \
   --data Gasoline_Prices \
+  --use_retrieved_text 0 \
+  --use_retrieved_value 1 \
   --features M \
   --freq w \
   --seq_len 36 \
   --label_len 18 \
   --pred_len 12 \
   --factor 3 \
-  --enc_in 9 \
-  --dec_in 9 \
-  --c_out 9 \
+  --enc_in 1 \
+  --dec_in 1 \
+  --c_out 1 \
   --des 'Exp' \
   --itr 1 \
   --d_model $d_model \

@@ -30,9 +30,51 @@ class FlattenHead(nn.Module):
         return x
 
 
+class PredictionFusionGate(nn.Module):
+    def __init__(self, pred_len, d_model, dropout=0.1):
+        super().__init__()
+
+        self.gate = nn.Sequential(
+            nn.Linear(pred_len * 2 + d_model * 2, d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model, 1),
+            nn.Sigmoid()
+        )
+
+    def forward(self, y_pre, y_llm, pre_feat, llm_feat):
+        """
+        y_pre:   [B, pred_len, 1]
+        y_llm:   [B, pred_len, 1]
+        pre_feat: [B, d_model]
+        llm_feat: [B, d_model]
+        """
+
+        y_pre_flat = y_pre.squeeze(-1)
+        y_llm_flat = y_llm.squeeze(-1)
+
+        fusion_input = torch.cat(
+            [
+                y_pre_flat,
+                y_llm_flat,
+                pre_feat,
+                llm_feat
+            ],
+            dim=-1
+        )
+
+        alpha = self.gate(fusion_input).unsqueeze(-1)
+        # [B, 1, 1]
+
+        y = alpha * y_pre + (1.0 - alpha) * y_llm
+
+        return y, alpha
+
+
 class Model(nn.Module):
     def __init__(self, configs, patch_len=16, stride=8):
         super(Model, self).__init__()
+
         self.task_name = configs.task_name
         self.pred_len = configs.pred_len
         self.seq_len = configs.seq_len
@@ -42,15 +84,15 @@ class Model(nn.Module):
         self.patch_len = configs.patch_len
         self.stride = configs.stride
 
-        # 可視需求調整兩種 prompt 的最大長度
-        self.retrieved_prompt_max_len = getattr(configs, "retrieved_prompt_max_len", 1024)
-        self.task_prompt_max_len = getattr(configs, "task_prompt_max_len", 512)
+        self.use_retrieved_text = bool(getattr(configs, 'use_retrieved_text', 1))
+        self.use_retrieved_value = bool(getattr(configs, 'use_retrieved_value', 1))
 
         if configs.llm_model == 'LLAMA':
             self.llama_config = LlamaConfig.from_pretrained('huggyllama/llama-7b')
             self.llama_config.num_hidden_layers = configs.llm_layers
             self.llama_config.output_attentions = True
             self.llama_config.output_hidden_states = True
+
             try:
                 self.llm_model = LlamaModel.from_pretrained(
                     'huggyllama/llama-7b',
@@ -66,6 +108,7 @@ class Model(nn.Module):
                     local_files_only=False,
                     config=self.llama_config,
                 )
+
             try:
                 self.tokenizer = LlamaTokenizer.from_pretrained(
                     'huggyllama/llama-7b',
@@ -85,6 +128,7 @@ class Model(nn.Module):
             self.gpt2_config.num_hidden_layers = configs.llm_layers
             self.gpt2_config.output_attentions = True
             self.gpt2_config.output_hidden_states = True
+
             try:
                 self.llm_model = GPT2Model.from_pretrained(
                     'openai-community/gpt2',
@@ -120,6 +164,7 @@ class Model(nn.Module):
             self.bert_config.num_hidden_layers = configs.llm_layers
             self.bert_config.output_attentions = True
             self.bert_config.output_hidden_states = True
+
             try:
                 self.llm_model = BertModel.from_pretrained(
                     'google-bert/bert-base-uncased',
@@ -149,6 +194,7 @@ class Model(nn.Module):
                     trust_remote_code=True,
                     local_files_only=False
                 )
+
         else:
             raise Exception('LLM model is not defined')
 
@@ -173,30 +219,65 @@ class Model(nn.Module):
         self.dropout = nn.Dropout(configs.dropout)
 
         self.patch_embedding = PatchEmbedding(
-            configs.d_model, self.patch_len, self.stride, configs.dropout
+            configs.d_model,
+            self.patch_len,
+            self.stride,
+            configs.dropout
         )
 
         self.word_embeddings = self.llm_model.get_input_embeddings().weight
         self.vocab_size = self.word_embeddings.shape[0]
         self.num_tokens = 1000
-        self.mapping_layer = nn.Linear(self.vocab_size, self.num_tokens)
+
+        self.mapping_layer = nn.Linear(
+            self.vocab_size,
+            self.num_tokens
+        )
 
         self.reprogramming_layer = ReprogrammingLayer(
-            configs.d_model, configs.n_heads, self.d_ff, self.d_llm
+            configs.d_model,
+            configs.n_heads,
+            self.d_ff,
+            self.d_llm
         )
 
         self.patch_nums = int((configs.seq_len - self.patch_len) / self.stride + 2)
         self.head_nf = self.d_ff * self.patch_nums
 
         if self.task_name in ['long_term_forecast', 'short_term_forecast']:
-            self.output_projection = FlattenHead(
-                configs.enc_in, self.head_nf, self.pred_len,
+
+            # Time-series patch expert head
+            self.output_projection_pre = FlattenHead(
+                configs.enc_in,
+                self.head_nf,
+                self.pred_len,
                 head_dropout=configs.dropout
             )
+
+            # LLM semantic expert head
+            self.output_projection_llm = nn.Sequential(
+                nn.LayerNorm(self.d_ff),
+                nn.Linear(self.d_ff, self.d_ff),
+                nn.GELU(),
+                nn.Dropout(configs.dropout),
+                nn.Linear(self.d_ff, self.pred_len)
+            )
+
+            # Prediction-level fusion gate
+            self.prediction_fusion_gate = PredictionFusionGate(
+                pred_len=self.pred_len,
+                d_model=self.d_ff,
+                dropout=configs.dropout
+            )
+
         else:
             raise NotImplementedError
 
         self.normalize_layers = Normalize(configs.enc_in, affine=False)
+
+        self.last_prediction_gate = None
+        self.last_y_pre = None
+        self.last_y_llm = None
 
     def merge_text_window(self, text_seq):
         if text_seq is None:
@@ -208,50 +289,127 @@ class Model(nn.Module):
         for x in text_seq:
             if x is None:
                 continue
+
             x = str(x).strip()
+
             if len(x) == 0:
                 continue
+
             if x.lower() == 'nan':
                 continue
+
             if x not in seen:
                 cleaned.append(x)
                 seen.add(x)
 
         return " ".join(cleaned)
 
-    def build_retrieved_prompt(self, summary_text):
-        if summary_text is None or len(summary_text.strip()) == 0:
-            return (
-                "[Retrieved Information]\n"
-                "No external retrieved background is available.\n"
-            )
-
-        return (
-            "[Retrieved Information]\n"
-            "You are given background summaries related to this variable. "
-            "Use them as contextual knowledge for forecasting. "
-            "Do not copy the text directly; instead, extract useful short-term "
-            "or long-term signals.\n\n"
-            f"{summary_text}\n"
-        )
-
-    def build_task_prompt(
+    def build_forecast_prompt(
         self,
+        summary_text,
+        retrieved_future_text,
         min_values_str,
         max_values_str,
         median_values_str,
         trend_str,
         lags_values_str
     ):
+        if summary_text is None or len(str(summary_text).strip()) == 0:
+            summary_text = "No retrieved textual context is available."
+
+        if retrieved_future_text is None or len(str(retrieved_future_text).strip()) == 0:
+            retrieved_future_text = "No retrieved numerical future horizon is available."
+
         return (
-            "[Task Instructions]\n"
-            f"Dataset description: {self.description}\n"
-            f"Task description: forecast the next {self.pred_len} steps "
-            f"given the previous {self.seq_len} steps information.\n"
-            "Input statistics:\n"
+            "[Retrieved Relevant Event Summary]\n"
+            "The following retrieved summaries are associated with historical time-series segments "
+            f"that are similar to the current previous {self.seq_len} time steps. "
+            "Use them as auxiliary contextual signals for forecasting, not as direct labels.\n\n"
+            f"{summary_text}\n\n"
+
+            "[Retrieved Numerical Future Horizons]\n"
+            "The following sequences are future horizons following similar retrieved historical segments. "
+            "They are references from training-period retrieval memory and should be treated as auxiliary pattern signals, "
+            "not copied directly.\n\n"
+            f"{retrieved_future_text}\n\n"
+
+            "[Dataset Description]\n"
+            f"{self.description}\n\n"
+
+            "[Input Statistics]\n"
+            f"- min value: {min_values_str}\n"
+            f"- max value: {max_values_str}\n"
+            f"- median value: {median_values_str}\n"
             f"- trend of input: {trend_str}\n"
-            f"- top 5 lags: {lags_values_str}\n"
+            f"- top 5 lags: {lags_values_str}\n\n"
+
+            "[Forecasting Instruction]\n"
+            f"You are forecasting the next {self.pred_len} time steps based on the previous {self.seq_len} time steps. "
+            "Use the numerical input sequence as the primary evidence. "
+            "Use the retrieved summaries and retrieved numerical horizons only as auxiliary references. "
+            "Analyze the input statistics, recent trend, lag structure, volatility, possible regime shift, "
+            "and any upward or downward pressure suggested by the retrieved context. "
+            "Your internal representation should guide the forecasting model toward the most plausible future trajectory. "
+            "Do not copy retrieved future values directly. "
+            "Do not output text; encode useful forecasting information for prediction.\n\n"
+
+            "[Reference Data]\n"
         )
+
+    def format_retrieved_future(self, retrieved_future_b):
+        if retrieved_future_b is None:
+            return ""
+
+        if not torch.is_tensor(retrieved_future_b):
+            retrieved_future_b = torch.tensor(retrieved_future_b)
+
+        if retrieved_future_b.numel() == 0:
+            return ""
+
+        arr = retrieved_future_b.detach().float().cpu()
+
+        if arr.dim() == 1:
+            arr = arr.reshape(1, -1)
+
+        lines = []
+
+        for k in range(arr.shape[0]):
+            values = ", ".join([f"{v:.4f}" for v in arr[k].tolist()])
+            lines.append(f"Top-{k + 1} retrieved future horizon: [{values}]")
+
+        return "\n".join(lines)
+
+    def parse_aux_input(self, text, B):
+        summary_list = [""] * B
+        retrieved_future = None
+
+        if isinstance(text, dict):
+
+            if self.use_retrieved_text:
+                raw_summary = text.get('summary_text', [""] * B)
+
+                if isinstance(raw_summary, str):
+                    summary_list = [raw_summary] * B
+                else:
+                    summary_list = list(raw_summary)
+
+            if self.use_retrieved_value:
+                retrieved_future = text.get('retrieved_future', None)
+
+        else:
+            if self.use_retrieved_text and text is not None:
+                summary_list = [
+                    self.merge_text_window(text_seq)
+                    for text_seq in text
+                ]
+
+        if not self.use_retrieved_text:
+            summary_list = [""] * B
+
+        if not self.use_retrieved_value:
+            retrieved_future = None
+
+        return summary_list, retrieved_future
 
     def tokenize_to_embeddings(self, text_list, max_length, device):
         encoded = self.tokenizer(
@@ -266,37 +424,72 @@ class Model(nn.Module):
         attention_mask = encoded.attention_mask.to(device)
 
         embeddings = self.llm_model.get_input_embeddings()(input_ids)
+
         return embeddings, attention_mask
 
-    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, text=None, mask=None):
+    def masked_mean_pooling(self, hidden, mask):
+        """
+        hidden: [B, L, d]
+        mask:   [B, L]
+        """
+        mask = mask.unsqueeze(-1).float()
+        hidden = hidden * mask
+
+        denom = mask.sum(dim=1).clamp(min=1.0)
+
+        return hidden.sum(dim=1) / denom
+
+    def forward(
+        self,
+        x_enc,
+        x_mark_enc,
+        x_dec,
+        x_mark_dec,
+        text=None,
+        retrieved_future=None,
+        mask=None
+    ):
         if self.task_name in ['long_term_forecast', 'short_term_forecast']:
-            dec_out = self.forecast(x_enc, x_mark_enc, x_dec, x_mark_dec, text)
+
+            if retrieved_future is not None:
+                if isinstance(text, dict):
+                    text['retrieved_future'] = retrieved_future
+                else:
+                    text = {
+                        'summary_text': text,
+                        'retrieved_future': retrieved_future
+                    }
+
+            dec_out = self.forecast(
+                x_enc,
+                x_mark_enc,
+                x_dec,
+                x_mark_dec,
+                text=text
+            )
+
             return dec_out[:, -self.pred_len:, :]
+
         return None
 
     def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec, text=None):
         x_enc = self.normalize_layers(x_enc, 'norm')
 
         B, T, N = x_enc.size()
+
         assert N == 1, f"Scheme A expects single-variable input, but got N={N}"
 
-        x_enc = x_enc.permute(0, 2, 1).contiguous().reshape(B * N, T, 1)
+        x_enc_reshaped = x_enc.permute(0, 2, 1).contiguous().reshape(B * N, T, 1)
 
-        min_values = torch.min(x_enc, dim=1)[0]
-        max_values = torch.max(x_enc, dim=1)[0]
-        medians = torch.median(x_enc, dim=1).values
-        lags = self.calcute_lags(x_enc)
-        trends = x_enc.diff(dim=1).sum(dim=1)
+        min_values = torch.min(x_enc_reshaped, dim=1)[0]
+        max_values = torch.max(x_enc_reshaped, dim=1)[0]
+        medians = torch.median(x_enc_reshaped, dim=1).values
+        lags = self.calcute_lags(x_enc_reshaped)
+        trends = x_enc_reshaped.diff(dim=1).sum(dim=1)
 
-        if text is not None:
-            batch_summary_prompt = [
-                self.merge_text_window(text_seq) for text_seq in text
-            ]
-        else:
-            batch_summary_prompt = [""] * B
+        batch_summary_prompt, batch_retrieved_future = self.parse_aux_input(text, B)
 
-        retrieved_prompt_list = []
-        task_prompt_list = []
+        forecast_prompt_list = []
 
         for b in range(B):
             min_values_str = str(min_values[b].tolist()[0])
@@ -307,8 +500,16 @@ class Model(nn.Module):
 
             summary_text = batch_summary_prompt[b] if b < len(batch_summary_prompt) else ""
 
-            retrieved_prompt = self.build_retrieved_prompt(summary_text)
-            task_prompt = self.build_task_prompt(
+            if batch_retrieved_future is not None:
+                retrieved_future_text = self.format_retrieved_future(
+                    batch_retrieved_future[b]
+                )
+            else:
+                retrieved_future_text = ""
+
+            forecast_prompt = self.build_forecast_prompt(
+                summary_text=summary_text,
+                retrieved_future_text=retrieved_future_text,
                 min_values_str=min_values_str,
                 max_values_str=max_values_str,
                 median_values_str=median_values_str,
@@ -316,20 +517,11 @@ class Model(nn.Module):
                 lags_values_str=lags_values_str
             )
 
-            retrieved_prompt_list.append(retrieved_prompt)
-            task_prompt_list.append(task_prompt)
+            forecast_prompt_list.append(forecast_prompt)
 
-        x_enc = x_enc.reshape(B, N, T).permute(0, 2, 1).contiguous()
-
-        retrieved_emb, retrieved_mask = self.tokenize_to_embeddings(
-            retrieved_prompt_list,
-            max_length=self.retrieved_prompt_max_len,
-            device=x_enc.device
-        )
-
-        task_emb, task_mask = self.tokenize_to_embeddings(
-            task_prompt_list,
-            max_length=self.task_prompt_max_len,
+        prompt_emb, prompt_mask = self.tokenize_to_embeddings(
+            forecast_prompt_list,
+            max_length=2048,
             device=x_enc.device
         )
 
@@ -337,60 +529,135 @@ class Model(nn.Module):
             self.word_embeddings.permute(1, 0)
         ).permute(1, 0)
 
-        x_enc = x_enc.permute(0, 2, 1).contiguous()
-        enc_out, n_vars = self.patch_embedding(x_enc.to(torch.bfloat16))
-        enc_out = self.reprogramming_layer(enc_out, source_embeddings, source_embeddings)
-
-        # [retrieved prompt tokens] + [task prompt tokens] + [time-series patch embeddings]
-        llama_enc_out = torch.cat([retrieved_emb, task_emb, enc_out], dim=1)
-
-        patch_mask = torch.ones(
-            (B, enc_out.shape[1]),
-            dtype=retrieved_mask.dtype,
-            device=x_enc.device
+        # ==========================================================
+        # 1. Time-series patch expert
+        # ==========================================================
+        x_patch = x_enc.permute(0, 2, 1).contiguous()
+        enc_out, n_vars = self.patch_embedding(x_patch.to(torch.bfloat16))
+        enc_out = self.reprogramming_layer(
+            enc_out,
+            source_embeddings,
+            source_embeddings
         )
-        full_attention_mask = torch.cat([retrieved_mask, task_mask, patch_mask], dim=1)
 
-        dec_out = self.llm_model(
-            inputs_embeds=llama_enc_out,
-            attention_mask=full_attention_mask
+        PRE = enc_out[:, :, :self.d_ff]
+
+        pre_out = torch.reshape(
+            PRE,
+            (-1, n_vars, PRE.shape[-1], PRE.shape[-2])
+        )
+
+        pre_out = pre_out.contiguous()
+
+        y_pre = self.output_projection_pre(pre_out)
+        y_pre = y_pre.permute(0, 2, 1).contiguous()
+        # [B, pred_len, 1]
+
+        # ==========================================================
+        # 2. LLM semantic expert
+        # ==========================================================
+        llm_hidden = self.llm_model(
+            inputs_embeds=prompt_emb,
+            attention_mask=prompt_mask
         ).last_hidden_state
 
-        dec_out = dec_out[:, :, :self.d_ff]
+        LLME = llm_hidden[:, :, :self.d_ff]
 
-        dec_out = torch.reshape(
-            dec_out, (-1, n_vars, dec_out.shape[-2], dec_out.shape[-1])
+        llm_feat = self.masked_mean_pooling(
+            LLME,
+            prompt_mask
         )
-        dec_out = dec_out.permute(0, 1, 3, 2).contiguous()
+        # [B, d_ff]
 
-        # 只取最後 patch 對應的位置做預測
-        dec_out = self.output_projection(dec_out[:, :, :, -self.patch_nums:])
-        dec_out = dec_out.permute(0, 2, 1).contiguous()
+        y_llm = self.output_projection_llm(llm_feat).unsqueeze(-1)
+        # [B, pred_len, 1]
 
-        dec_out = self.normalize_layers(dec_out, 'denorm')
+        # ==========================================================
+        # 3. Prediction-level fusion
+        # ==========================================================
+        pre_feat = PRE.mean(dim=1)
+        # [B, d_ff]
+
+        y_fused, pred_gate = self.prediction_fusion_gate(
+            y_pre=y_pre,
+            y_llm=y_llm,
+            pre_feat=pre_feat,
+            llm_feat=llm_feat
+        )
+
+        self.last_prediction_gate = pred_gate.detach()
+        self.last_y_pre = y_pre.detach()
+        self.last_y_llm = y_llm.detach()
+
+        dec_out = self.normalize_layers(y_fused, 'denorm')
 
         return dec_out
 
     def calcute_lags(self, x_enc):
-        q_fft = torch.fft.rfft(x_enc.permute(0, 2, 1).contiguous(), dim=-1)
-        k_fft = torch.fft.rfft(x_enc.permute(0, 2, 1).contiguous(), dim=-1)
+        q_fft = torch.fft.rfft(
+            x_enc.permute(0, 2, 1).contiguous(),
+            dim=-1
+        )
+
+        k_fft = torch.fft.rfft(
+            x_enc.permute(0, 2, 1).contiguous(),
+            dim=-1
+        )
+
         res = q_fft * torch.conj(k_fft)
-        corr = torch.fft.irfft(res, dim=-1)
-        mean_value = torch.mean(corr, dim=1)
-        _, lags = torch.topk(mean_value, self.top_k, dim=-1)
+
+        corr = torch.fft.irfft(
+            res,
+            dim=-1
+        )
+
+        mean_value = torch.mean(
+            corr,
+            dim=1
+        )
+
+        _, lags = torch.topk(
+            mean_value,
+            self.top_k,
+            dim=-1
+        )
+
         return lags
 
 
 class ReprogrammingLayer(nn.Module):
-    def __init__(self, d_model, n_heads, d_keys=None, d_llm=None, attention_dropout=0.1):
+    def __init__(
+        self,
+        d_model,
+        n_heads,
+        d_keys=None,
+        d_llm=None,
+        attention_dropout=0.1
+    ):
         super(ReprogrammingLayer, self).__init__()
 
         d_keys = d_keys or (d_model // n_heads)
 
-        self.query_projection = nn.Linear(d_model, d_keys * n_heads)
-        self.key_projection = nn.Linear(d_llm, d_keys * n_heads)
-        self.value_projection = nn.Linear(d_llm, d_keys * n_heads)
-        self.out_projection = nn.Linear(d_keys * n_heads, d_llm)
+        self.query_projection = nn.Linear(
+            d_model,
+            d_keys * n_heads
+        )
+
+        self.key_projection = nn.Linear(
+            d_llm,
+            d_keys * n_heads
+        )
+
+        self.value_projection = nn.Linear(
+            d_llm,
+            d_keys * n_heads
+        )
+
+        self.out_projection = nn.Linear(
+            d_keys * n_heads,
+            d_llm
+        )
+
         self.n_heads = n_heads
         self.dropout = nn.Dropout(attention_dropout)
 
@@ -399,11 +666,24 @@ class ReprogrammingLayer(nn.Module):
         S, _ = source_embedding.shape
         H = self.n_heads
 
-        target_embedding = self.query_projection(target_embedding).view(B, L, H, -1)
-        source_embedding = self.key_projection(source_embedding).view(S, H, -1)
-        value_embedding = self.value_projection(value_embedding).view(S, H, -1)
+        target_embedding = self.query_projection(
+            target_embedding
+        ).view(B, L, H, -1)
 
-        out = self.reprogramming(target_embedding, source_embedding, value_embedding)
+        source_embedding = self.key_projection(
+            source_embedding
+        ).view(S, H, -1)
+
+        value_embedding = self.value_projection(
+            value_embedding
+        ).view(S, H, -1)
+
+        out = self.reprogramming(
+            target_embedding,
+            source_embedding,
+            value_embedding
+        )
+
         out = out.reshape(B, L, -1)
 
         return self.out_projection(out)
@@ -413,8 +693,20 @@ class ReprogrammingLayer(nn.Module):
 
         scale = 1. / sqrt(E)
 
-        scores = torch.einsum("blhe,she->bhls", target_embedding, source_embedding)
-        A = self.dropout(torch.softmax(scale * scores, dim=-1))
-        reprogramming_embedding = torch.einsum("bhls,she->blhe", A, value_embedding)
+        scores = torch.einsum(
+            "blhe,she->bhls",
+            target_embedding,
+            source_embedding
+        )
+
+        A = self.dropout(
+            torch.softmax(scale * scores, dim=-1)
+        )
+
+        reprogramming_embedding = torch.einsum(
+            "bhls,she->blhe",
+            A,
+            value_embedding
+        )
 
         return reprogramming_embedding

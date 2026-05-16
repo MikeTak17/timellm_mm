@@ -1,63 +1,58 @@
 import re
 import time
+import json
 import requests
 import pandas as pd
+from pathlib import Path
 from tqdm import tqdm
 
-# =========================
-# 1. 讀資料
-# =========================
-input_path = "/home/tak/Time-LLM-mm/dataset/Environment/pipeline_output/environment_text.csv"
-output_path = "/home/tak/Time-LLM-mm/dataset/Environment/pipeline_output/environment_text_with_summary.csv"
 
-df = pd.read_csv(input_path)
+# =========================
+# 1. 路徑設定
+# =========================
+input_path = "/home/tak/Time-LLM-mm/environment_text.csv"
+output_path = "/home/tak/Time-LLM-mm/environment_text_with_text_summary.csv"
+cache_path = "/home/tak/Time-LLM-mm/retrieved_text_summary_cache.json"
+
 
 # =========================
 # 2. Ollama 設定
 # =========================
 OLLAMA_URL = "http://localhost:11434/api/generate"
-MODEL_NAME = "llama3.2:3b"   # 可改成 "llama3.2:3b"
+MODEL_NAME = "llama3.2:3b"
 REQUEST_TIMEOUT = 180
 
-# =========================
-# 3. 抓出所有 retrieved_text 欄位
-# =========================
-all_cols = df.columns.tolist()
-retrieved_cols = [c for c in all_cols if c.startswith("retrieved_text_")]
+SAVE_EVERY_N_TEXTS = 100
 
-raw_variables = [
+
+# =========================
+# 3. 讀資料
+# =========================
+df = pd.read_csv(input_path)
+
+all_cols = df.columns.tolist()
+
+retrieved_text_cols = [
     c for c in all_cols
-    if not c.startswith("retrieved_text_")
-    and c != "date"
-    and not c.startswith("summary_")
+    if c.startswith("retrieved_text_")
 ]
 
-def get_rank(col_name):
-    m = re.search(r"_(\d+)$", col_name)
-    return int(m.group(1)) if m else 999
-
-variable_to_textcols = {}
-for var in raw_variables:
-    matched = [col for col in retrieved_cols if var in col]
-    matched = sorted(matched, key=get_rank)
-    variable_to_textcols[var] = matched
-
-print("原始變量：")
-for v in raw_variables:
-    print("-", v)
-
-print("\n每個變量對應的 retrieved_text 欄位數：")
-for var, cols in variable_to_textcols.items():
-    print(f"{var}: {len(cols)}")
+print(f"retrieved_text 欄位數: {len(retrieved_text_cols)}")
 
 
 # =========================
 # 4. 工具函式
 # =========================
-def clip_text(text, max_chars=500):
+def normalize_text(text):
     text = str(text).replace("\n", " ").strip()
     text = re.sub(r"\s+", " ", text)
+    return text
+
+
+def clip_text(text, max_chars=900):
+    text = normalize_text(text)
     return text[:max_chars]
+
 
 def clean_summary(text):
     text = str(text).strip().replace("\n", " ")
@@ -68,17 +63,36 @@ def clean_summary(text):
         "Background:",
         "Background summary:",
         "Here is a summary:",
+        "Final summary:",
     ]
+
     for p in prefixes_to_remove:
         if text.startswith(p):
             text = text[len(p):].strip()
 
-    # 有些模型會多補引號
-    text = text.strip("\"' ")
+    # remove years like 1990, 2008, 2024
+    text = re.sub(r"\b(18|19|20|21)\d{2}\b", "", text)
+
+    # remove date-like expressions
+    text = re.sub(
+        r"\b(January|February|March|April|May|June|July|August|September|October|November|December)\b",
+        "",
+        text,
+        flags=re.IGNORECASE
+    )
+    text = re.sub(r"\b(Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\b", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bQ[1-4]\b", "", text, flags=re.IGNORECASE)
+
+    # remove exact numbers if you also want no numbers
+    text = re.sub(r"\b\d+(?:\.\d+)?\b", "", text)
+
+    text = re.sub(r"\s+", " ", text)
+    text = text.strip("\"' ,.;:-")
 
     return text
 
-def call_ollama(prompt, model=MODEL_NAME, num_predict=80, temperature=0.1):
+
+def call_ollama(prompt, model=MODEL_NAME, num_predict=60, temperature=0.1):
     payload = {
         "model": model,
         "prompt": prompt,
@@ -96,173 +110,194 @@ def call_ollama(prompt, model=MODEL_NAME, num_predict=80, temperature=0.1):
         json=payload,
         timeout=REQUEST_TIMEOUT
     )
+
     response.raise_for_status()
 
     data = response.json()
+
     return clean_summary(data.get("response", ""))
 
-# =========================
-# 5. Prompt 模板
-# =========================
-def build_single_text_prompt(variable_name, text):
-    text = clip_text(text, max_chars=700)
+
+def build_text_summary_prompt(text):
+    text = clip_text(text, max_chars=900)
 
     return f"""
-You are summarizing retrieved facts for a time-series variable.
+    You are summarizing retrieved event text for time-series forecasting.
 
-Variable:
-{variable_name}
+    Task:
+    Compress the retrieved text into one short trend-oriented background signal.
 
-Task:
-Compress the retrieved text into one very short background statement.
+    Rules:
+    - Focus on trend, direction, pressure, momentum, volatility, or market condition
+    - Explain whether the text implies upward pressure, downward pressure, stability, uncertainty, or volatility
+    - Remove all years, dates, source names, exact numbers, and unnecessary details
+    - Do not mention any year
+    - Do not copy any date-like expression
+    - Do not make direct numerical predictions
+    - Output only 1 sentence
+    - Maximum 35 words
+    - No bullet points
 
-Rules:
-- Keep only general background knowledge and common patterns
-- Remove all dates, source names, exact numbers, and unnecessary details
-- Ignore duplicated or noisy facts
-- Do not make predictions
-- Output only 1 sentence
-- Maximum 40 words
-- No bullet points
+    Retrieved text:
+    {text}
 
-Retrieved text:
-{text}
+    Summary:
+    """.strip()
 
-Summary:
-""".strip()
 
-def build_final_prompt(variable_name, short_summaries):
-    merged_text = "\n".join(
-        f"- {clip_text(s, max_chars=160)}"
-        for s in short_summaries
-        if isinstance(s, str) and s.strip()
-    )
-
-    return f"""
-You are summarizing retrieved facts for a time-series variable.
-
-Variable:
-{variable_name}
-
-Task:
-Combine the short summaries into one concise background paragraph.
-
-Rules:
-- Keep only shared background patterns and broad context
-- Remove all dates, source names, exact numbers, and unnecessary details
-- Ignore duplicated or noisy facts
-- Do not make predictions
-- Output only 1-2 sentences
-- Maximum 60 words
-- No bullet points
-
-Short summaries:
-{merged_text}
-
-Final summary:
-""".strip()
-
-# =========================
-# 6. Two-stage summarize
-# =========================
-def summarize_texts_two_stage(variable_name, texts, sleep_sec=0.0):
-    valid_texts = [
-        clip_text(t, max_chars=900)
-        for t in texts
-        if isinstance(t, str) and t.strip()
-    ]
-
-    if len(valid_texts) == 0:
+def summarize_single_text(text):
+    if not isinstance(text, str):
         return ""
 
-    # Stage 1: 每段各自摘要
-    short_summaries = []
-    for t in valid_texts:
-        prompt = build_single_text_prompt(variable_name, t)
-        try:
-            s = call_ollama(prompt, num_predict=60, temperature=0.1)
-            if s:
-                short_summaries.append(s)
-        except Exception as e:
-            print(f"[Stage1 Error] {variable_name}: {e}")
+    text = normalize_text(text)
 
-        if sleep_sec > 0:
-            time.sleep(sleep_sec)
-
-    if len(short_summaries) == 0:
+    if not text:
         return ""
 
-    # 如果只有一段，就直接回傳
-    if len(short_summaries) == 1:
-        return clean_summary(short_summaries[0])
+    prompt = build_text_summary_prompt(text)
 
-    # Stage 2: 合成 final summary
-    final_prompt = build_final_prompt(variable_name, short_summaries)
     try:
-        final_summary = call_ollama(final_prompt, num_predict=80, temperature=0.1)
-        return clean_summary(final_summary)
+        return call_ollama(
+            prompt,
+            num_predict=60,
+            temperature=0.1
+        )
     except Exception as e:
-        print(f"[Stage2 Error] {variable_name}: {e}")
-        # fallback：回傳前兩段合併
-        return clean_summary(" ".join(short_summaries[:2]))
+        print(f"[Summary Error] {e}")
+        return ""
 
-# =========================
-# 7. 檢查 Ollama 是否可用
-# =========================
-def check_ollama():
-    test_prompt = "Reply with only: OK"
+
+def load_cache(cache_path):
+    path = Path(cache_path)
+
+    if not path.exists():
+        return {}
+
     try:
-        out = call_ollama(test_prompt, num_predict=5, temperature=0.0)
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_cache(cache, cache_path):
+    path = Path(cache_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cache, f, ensure_ascii=False, indent=2)
+
+
+def check_ollama():
+    try:
+        out = call_ollama(
+            "Reply with only: OK",
+            num_predict=5,
+            temperature=0.0
+        )
         print(f"Ollama 測試輸出: {out}")
         return True
     except Exception as e:
         print(f"Ollama 連線失敗: {e}")
         return False
 
+
 if not check_ollama():
-    raise RuntimeError("無法連線到 Ollama，請先確認 ollama serve 與模型已可使用")
+    raise RuntimeError("無法連線到 Ollama，請確認 ollama serve 與模型已啟動")
+
 
 # =========================
-# 8. 逐列逐變量產生 summary
+# 5. 收集 unique retrieved text
 # =========================
-SAVE_EVERY_N_ROWS = 50  # 每處理幾列先存一次，避免中途斷掉
+unique_texts = set()
 
-for var, text_cols in variable_to_textcols.items():
-    summary_col = f"summary_{var}"
-    summaries = []
+for col in tqdm(retrieved_text_cols, desc="Collect unique texts"):
+    values = df[col].dropna().astype(str)
 
-    print(f"\n開始處理變量: {var}")
+    for v in values:
+        v = normalize_text(v)
 
-    # 如果已存在欄位且你想續跑，可讀舊值
-    existing_values = df[summary_col].tolist() if summary_col in df.columns else None
+        if v:
+            unique_texts.add(v)
 
-    for idx, row in tqdm(df.iterrows(), total=len(df)):
-        # 續跑模式：已有結果就跳過
-        if existing_values is not None:
-            existing_val = existing_values[idx]
-            if pd.notna(existing_val) and str(existing_val).strip():
-                summaries.append(existing_val)
-                continue
+unique_texts = sorted(unique_texts)
 
-        texts = [row[c] for c in text_cols if c in row.index and pd.notna(row[c])]
+print(f"unique retrieved text 數量: {len(unique_texts)}")
 
-        if len(texts) == 0:
-            summaries.append("")
-            continue
-
-        summary = summarize_texts_two_stage(var, texts, sleep_sec=0.0)
-        summaries.append(summary)
-
-        # 定期存檔
-        if (idx + 1) % SAVE_EVERY_N_ROWS == 0:
-            df.loc[:idx, summary_col] = summaries
-            df.to_csv(output_path, index=False)
-            print(f"已暫存到: {output_path} (row {idx + 1})")
-
-    df[summary_col] = summaries
 
 # =========================
-# 9. 存檔
+# 6. 對 unique text 做 summary
 # =========================
+summary_cache = load_cache(cache_path)
+
+print(f"已存在 cache 數量: {len(summary_cache)}")
+
+processed_count = 0
+
+for text in tqdm(unique_texts, desc="Summarizing unique texts"):
+
+    if text in summary_cache:
+        continue
+
+    summary = summarize_single_text(text)
+
+    summary_cache[text] = summary
+
+    processed_count += 1
+
+    if processed_count % SAVE_EVERY_N_TEXTS == 0:
+        save_cache(summary_cache, cache_path)
+        print(f"已暫存 cache: {cache_path}，新增 {processed_count} 筆")
+
+save_cache(summary_cache, cache_path)
+
+print(f"summary cache 完成，總數: {len(summary_cache)}")
+
+
+# =========================
+# 7. 將 retrieved_text_* 替換成 retrieved_text_summary_*
+# =========================
+summary_cols = {}
+
+for col in tqdm(retrieved_text_cols, desc="Replacing retrieved text with summaries"):
+
+    summary_col = col.replace(
+        "retrieved_text_",
+        "retrieved_text_summary_",
+        1
+    )
+
+    summary_cols[summary_col] = df[col].apply(
+        lambda x: summary_cache.get(normalize_text(x), "")
+        if pd.notna(x) and normalize_text(x)
+        else ""
+    )
+
+
+summary_df = pd.DataFrame(summary_cols)
+
+
+# =========================
+# 8. 刪除原始 retrieved_text_*，保留 summary
+# =========================
+df = df.drop(
+    columns=retrieved_text_cols,
+    errors="ignore"
+)
+
+df = pd.concat(
+    [df, summary_df],
+    axis=1
+)
+
+
+# =========================
+# 9. 輸出
+# =========================
+Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+
 df.to_csv(output_path, index=False)
+
 print(f"\n完成，已輸出到: {output_path}")
+print(f"刪除原始 retrieved_text 欄位數: {len(retrieved_text_cols)}")
+print(f"新增 retrieved_text_summary 欄位數: {len(summary_df.columns)}")
