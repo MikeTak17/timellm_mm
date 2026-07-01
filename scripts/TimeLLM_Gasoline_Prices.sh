@@ -1,11 +1,11 @@
 model_name=TimeLLM
 train_epochs=10
 learning_rate=0.0001
-llama_layers=6
+llama_layers=4
 
 master_port=00097
 num_process=1
-batch_size=4
+batch_size=2
 d_model=32
 d_ff=128
 
@@ -19,8 +19,10 @@ accelerate launch --mixed_precision bf16 --num_processes $num_process --main_pro
   --model_id Gasoline_Prices_36_12 \
   --model $model_name \
   --data Gasoline_Prices \
-  --use_retrieved_text 0 \
+  --use_retrieved_text 1 \
   --use_retrieved_value 1 \
+  --debug_retrieved_text 0 \
+  --debug_retrieved_text_limit 3 \
   --features M \
   --freq w \
   --seq_len 36 \

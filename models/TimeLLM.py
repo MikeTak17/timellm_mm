@@ -1,3 +1,4 @@
+import re
 from math import sqrt
 
 import torch
@@ -71,6 +72,44 @@ class PredictionFusionGate(nn.Module):
         return y, alpha
 
 
+
+
+class ThreeExpertPredictionFusionGate(nn.Module):
+    def __init__(self, pred_len, d_model, dropout=0.1):
+        super().__init__()
+        self.gate = nn.Sequential(
+            nn.Linear(pred_len * 3 + d_model * 3, d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model, 3)
+        )
+
+    def forward(self, y_pre, y_llm, y_text, pre_feat, llm_feat, text_feat):
+        """
+        y_pre:    [B, pred_len, 1]  time-series patch expert
+        y_llm:    [B, pred_len, 1]  original mixed prompt LLM expert
+        y_text:   [B, pred_len, 1]  retrieved-text-only LLM expert
+        pre_feat: [B, d_model]
+        llm_feat: [B, d_model]
+        text_feat:[B, d_model]
+        """
+        fusion_input = torch.cat(
+            [
+                y_pre.squeeze(-1),
+                y_llm.squeeze(-1),
+                y_text.squeeze(-1),
+                pre_feat,
+                llm_feat,
+                text_feat,
+            ],
+            dim=-1
+        )
+        weights = torch.softmax(self.gate(fusion_input), dim=-1).unsqueeze(-1).unsqueeze(-1)
+        y_stack = torch.stack([y_pre, y_llm, y_text], dim=1)
+        y = (weights * y_stack).sum(dim=1)
+        return y, weights.squeeze(-1).squeeze(-1)
+
+
 class Model(nn.Module):
     def __init__(self, configs, patch_len=16, stride=8):
         super(Model, self).__init__()
@@ -86,6 +125,9 @@ class Model(nn.Module):
 
         self.use_retrieved_text = bool(getattr(configs, 'use_retrieved_text', 1))
         self.use_retrieved_value = bool(getattr(configs, 'use_retrieved_value', 1))
+        self.debug_retrieved_text = bool(getattr(configs, 'debug_retrieved_text', 1))
+        self.debug_retrieved_text_limit = int(getattr(configs, 'debug_retrieved_text_limit', 3))
+        self.debug_retrieved_text_printed = 0
 
         if configs.llm_model == 'LLAMA':
             self.llama_config = LlamaConfig.from_pretrained('huggyllama/llama-7b')
@@ -211,10 +253,18 @@ class Model(nn.Module):
         if configs.prompt_domain:
             self.description = configs.content
         else:
-            self.description = (
-                'The Electricity Transformer Temperature (ETT) is a crucial indicator '
-                'in the electric power long-term deployment.'
-            )
+            data_name = str(getattr(configs, 'data', '')).lower()
+            if 'gasoline' in data_name or 'gas' in data_name or 'petrol' in data_name:
+                self.description = (
+                    'This is a weekly gasoline retail price forecasting task. '
+                    'The target is the future trajectory of gasoline prices. '
+                    'Use the historical price sequence as the primary signal and use the retrieved textual context only as auxiliary evidence about oil prices, demand, supply, regulation, refinery conditions, and market volatility.'
+                )
+            else:
+                self.description = (
+                    'The Electricity Transformer Temperature (ETT) is a crucial indicator '
+                    'in the electric power long-term deployment.'
+                )
 
         self.dropout = nn.Dropout(configs.dropout)
 
@@ -263,8 +313,20 @@ class Model(nn.Module):
                 nn.Linear(self.d_ff, self.pred_len)
             )
 
-            # Prediction-level fusion gate
-            self.prediction_fusion_gate = PredictionFusionGate(
+            # Retrieved-text-only LLM expert head
+            self.output_projection_text_llm = nn.Sequential(
+                nn.LayerNorm(self.d_ff),
+                nn.Linear(self.d_ff, self.d_ff),
+                nn.GELU(),
+                nn.Dropout(configs.dropout),
+                nn.Linear(self.d_ff, self.pred_len)
+            )
+
+            # Three-expert prediction-level fusion gate:
+            # 1) y_pre: time-series patch expert
+            # 2) y_llm: original mixed prompt LLM expert
+            # 3) y_text: retrieved-text-only LLM expert, similar to TimeMMD-style text branch
+            self.prediction_fusion_gate = ThreeExpertPredictionFusionGate(
                 pred_len=self.pred_len,
                 d_model=self.d_ff,
                 dropout=configs.dropout
@@ -278,6 +340,8 @@ class Model(nn.Module):
         self.last_prediction_gate = None
         self.last_y_pre = None
         self.last_y_llm = None
+        self.last_y_text_llm = None
+        self.last_prediction_weights = None
 
     def merge_text_window(self, text_seq):
         if text_seq is None:
@@ -304,6 +368,87 @@ class Model(nn.Module):
 
         return " ".join(cleaned)
 
+    def _debug_print_retrieved_text(self, summary_text, forecast_prompt, retrieved_text_prompt):
+        if not self.debug_retrieved_text:
+            return
+
+        if self.debug_retrieved_text_printed >= self.debug_retrieved_text_limit:
+            return
+
+        print("\n[RetrievedTextDebug] =============================")
+        print(f"[RetrievedTextDebug] sample_index={self.debug_retrieved_text_printed}")
+        print(f"[RetrievedTextDebug] use_retrieved_text={self.use_retrieved_text}")
+        print(f"[RetrievedTextDebug] use_retrieved_value={self.use_retrieved_value}")
+        print("[RetrievedTextDebug] summary_text=")
+        print(summary_text[:2000] if summary_text else "")
+        print("\n[RetrievedTextDebug] retrieved_text_prompt=")
+        print(retrieved_text_prompt[:2000] if retrieved_text_prompt else "")
+        print("\n[RetrievedTextDebug] forecast_prompt=")
+        print(forecast_prompt[:4000] if forecast_prompt else "")
+        print("[RetrievedTextDebug] =============================\n")
+
+        self.debug_retrieved_text_printed += 1
+
+    def _prepare_retrieved_text(self, summary_text, max_chunks=2, max_chars=1200):
+        if summary_text is None:
+            return ""
+
+        text = str(summary_text).strip()
+        if len(text) == 0 or text.lower() == 'nan':
+            return ""
+
+        text = re.sub(r"\s+", " ", text)
+
+        if len(text) > max_chars:
+            text = text[:max_chars]
+
+        chunks = []
+        sentence_split = re.split(r'(?<=[.!?])\s+', text)
+
+        if len(sentence_split) > 1:
+            chunks = [c.strip() for c in sentence_split if c.strip()]
+        else:
+            words = text.split()
+            if len(words) > 35:
+                chunk_size = max(18, len(words) // max_chunks)
+                chunks = [
+                    " ".join(words[i:i + chunk_size]).strip()
+                    for i in range(0, len(words), chunk_size)
+                ]
+            else:
+                chunks = [text]
+
+        keyword_pattern = re.compile(
+            r"\b(gasoline|fuel|oil|crude|energy|price|prices|cost|costs|market|demand|supply|volatility|trend|pressure|growth|stability|upward|downward|regime|refinery|import|export|economy)\b",
+            re.I,
+        )
+
+        selected = []
+        for chunk in chunks:
+            if not chunk:
+                continue
+            if keyword_pattern.search(chunk) or len(selected) == 0:
+                selected.append(chunk)
+            if len(selected) >= max_chunks:
+                break
+
+        if not selected:
+            selected = [text[:max_chars]]
+
+        cleaned = []
+        seen = set()
+        for chunk in selected:
+            chunk = re.sub(r"\s+", " ", chunk).strip()
+            if not chunk:
+                continue
+            key = chunk.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            cleaned.append(chunk)
+
+        return " ".join(cleaned[:max_chunks])
+
     def build_forecast_prompt(
         self,
         summary_text,
@@ -314,7 +459,8 @@ class Model(nn.Module):
         trend_str,
         lags_values_str
     ):
-        if summary_text is None or len(str(summary_text).strip()) == 0:
+        summary_text = self._prepare_retrieved_text(summary_text)
+        if len(summary_text) == 0:
             summary_text = "No retrieved textual context is available."
 
         if retrieved_future_text is None or len(str(retrieved_future_text).strip()) == 0:
@@ -347,6 +493,7 @@ class Model(nn.Module):
             f"You are forecasting the next {self.pred_len} time steps based on the previous {self.seq_len} time steps. "
             "Use the numerical input sequence as the primary evidence. "
             "Use the retrieved summaries and retrieved numerical horizons only as auxiliary references. "
+            "Prioritize the most relevant and specific evidence, and ignore generic or repetitive wording. "
             "Analyze the input statistics, recent trend, lag structure, volatility, possible regime shift, "
             "and any upward or downward pressure suggested by the retrieved context. "
             "Your internal representation should guide the forecasting model toward the most plausible future trajectory. "
@@ -354,6 +501,23 @@ class Model(nn.Module):
             "Do not output text; encode useful forecasting information for prediction.\n\n"
 
             "[Reference Data]\n"
+        )
+
+    def build_retrieved_text_prompt(self, summary_text):
+        summary_text = self._prepare_retrieved_text(summary_text)
+        if len(summary_text) == 0:
+            summary_text = "No retrieved textual context is available."
+
+        return (
+            "[Retrieved Text Forecasting Evidence]\n"
+            "The following text was retrieved from historical segments that are similar to the current input window.\n"
+            "Use only this retrieved text to infer latent forecasting signals.\n\n"
+            f"{summary_text}\n\n"
+            "[Instruction]\n"
+            f"Infer useful signals for forecasting the next {self.pred_len} time steps, including trend bias, "
+            "upward pressure, downward pressure, regime shift, and uncertainty. "
+            "Do not use retrieved numerical future values. "
+            "Do not output natural language; encode the information internally for prediction.\n"
         )
 
     def format_retrieved_future(self, retrieved_future_b):
@@ -490,6 +654,7 @@ class Model(nn.Module):
         batch_summary_prompt, batch_retrieved_future = self.parse_aux_input(text, B)
 
         forecast_prompt_list = []
+        retrieved_text_prompt_list = []
 
         for b in range(B):
             min_values_str = str(min_values[b].tolist()[0])
@@ -517,11 +682,24 @@ class Model(nn.Module):
                 lags_values_str=lags_values_str
             )
 
+            retrieved_text_prompt = self.build_retrieved_text_prompt(summary_text)
             forecast_prompt_list.append(forecast_prompt)
+            retrieved_text_prompt_list.append(retrieved_text_prompt)
+            self._debug_print_retrieved_text(
+                summary_text=summary_text,
+                forecast_prompt=forecast_prompt,
+                retrieved_text_prompt=retrieved_text_prompt,
+            )
 
         prompt_emb, prompt_mask = self.tokenize_to_embeddings(
             forecast_prompt_list,
             max_length=2048,
+            device=x_enc.device
+        )
+
+        text_prompt_emb, text_prompt_mask = self.tokenize_to_embeddings(
+            retrieved_text_prompt_list,
+            max_length=1024,
             device=x_enc.device
         )
 
@@ -573,21 +751,44 @@ class Model(nn.Module):
         # [B, pred_len, 1]
 
         # ==========================================================
-        # 3. Prediction-level fusion
+        # 3. Retrieved-text-only LLM expert, TimeMMD-style branch
+        # ==========================================================
+        text_llm_hidden = self.llm_model(
+            inputs_embeds=text_prompt_emb,
+            attention_mask=text_prompt_mask
+        ).last_hidden_state
+
+        TEXT_LLME = text_llm_hidden[:, :, :self.d_ff]
+
+        text_llm_feat = self.masked_mean_pooling(
+            TEXT_LLME,
+            text_prompt_mask
+        )
+        # [B, d_ff]
+
+        y_text_llm = self.output_projection_text_llm(text_llm_feat).unsqueeze(-1)
+        # [B, pred_len, 1]
+
+        # ==========================================================
+        # 4. Prediction-level fusion
         # ==========================================================
         pre_feat = PRE.mean(dim=1)
         # [B, d_ff]
 
-        y_fused, pred_gate = self.prediction_fusion_gate(
+        y_fused, pred_weights = self.prediction_fusion_gate(
             y_pre=y_pre,
             y_llm=y_llm,
+            y_text=y_text_llm,
             pre_feat=pre_feat,
-            llm_feat=llm_feat
+            llm_feat=llm_feat,
+            text_feat=text_llm_feat
         )
 
-        self.last_prediction_gate = pred_gate.detach()
+        self.last_prediction_gate = pred_weights.detach()
+        self.last_prediction_weights = pred_weights.detach()
         self.last_y_pre = y_pre.detach()
         self.last_y_llm = y_llm.detach()
+        self.last_y_text_llm = y_text_llm.detach()
 
         dec_out = self.normalize_layers(y_fused, 'denorm')
 

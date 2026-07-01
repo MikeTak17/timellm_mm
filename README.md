@@ -118,6 +118,7 @@ bash ./scripts/TimeLLM_Environment.sh
 ```
 ```bash
 bash ./scripts/TimeLLM_Gasoline_Prices_zeroshot.sh 
+
 ```
 ```bash
 bash ./scripts/TimeLLM_ETTh1.sh 

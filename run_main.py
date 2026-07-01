@@ -98,6 +98,8 @@ parser.add_argument('--llm_layers', type=int, default=6)
 parser.add_argument('--percent', type=int, default=100)
 parser.add_argument('--use_retrieved_text', type=int, default=1, help='1: use retrieved/summary text in TimeLLM prompt; 0: disable text input')
 parser.add_argument('--use_retrieved_value', type=int, default=1, help='1: use retrieved future horizon values in TimeLLM prompt; 0: disable value input')
+parser.add_argument('--debug_retrieved_text', type=int, default=0, help='1: print retrieved text prompts sent to the LLM')
+parser.add_argument('--debug_retrieved_text_limit', type=int, default=3, help='maximum number of retrieved-text prompt samples to print')
 
 args = parser.parse_args()
 
